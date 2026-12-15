@@ -99,7 +99,8 @@ def specialized(apis, session, chars, im):
         support[lang]=votes
     # Experimental diagnostic only: no change to production acceptance policy.
     valid = [v for v,score in nv if score >= .95 and re.fullmatch(r"[A-Za-z0-9-]{4,16}",v)]
-    candidate = valid[0] if len(valid)>=3 and len(set(valid))==1 else ""
+    credible = {v for v,score in nv if score>=.90 and re.fullmatch(r"[A-Za-z0-9-]{4,16}",v)}
+    candidate = valid[0] if len(valid)>=3 and len(credible)==1 else ""
     pairs = [pair[0] for pair in support["eng"] if pair[0] and pair[0]==pair[1]]
     accepted = candidate if candidate and pairs.count(candidate)>=2 and pairs.count(candidate)>len(pairs)/2 else ""
     return accepted, {"neural":nv,"tesseract":support}
@@ -159,11 +160,24 @@ def original_view_probe(apis, session, chars, crop):
         return ""
     candidate=votes[0]
     matches=set()
-    for idx,view in enumerate((crop,ImageOps.expand(tight,8,255),ImageOps.expand(tight,16,255))):
-        readings={tess(apis[model],view,7,True) for model in ("eng","spa")}
-        if readings=={candidate}:
-            matches.add(idx)
-        elif len(readings)==1 and any(re.fullmatch(r"[A-Za-z0-9-]{4,16}",v) for v in readings):
+    seen_views=set()
+    def check_views(variants):
+        for view in variants:
+            signature=(view.size,view.tobytes())
+            if signature in seen_views:
+                continue
+            seen_views.add(signature)
+            readings={tess(apis[model],view,7,True) for model in ("eng","spa")}
+            if readings=={candidate}:
+                matches.add(signature)
+            elif len(readings)==1 and any(re.fullmatch(r"[A-Za-z0-9-]{4,16}",v) for v in readings):
+                return False
+        return True
+    if not check_views((crop,ImageOps.expand(tight,8,255),ImageOps.expand(tight,16,255))):
+        return ""
+    if len(matches)<2:
+        extra=(ImageOps.autocontrast(crop,cutoff=1),crop.filter(ImageFilter.UnsharpMask(radius=0.8,percent=120,threshold=2)),crop.point(lambda p:255 if p>180 else 0))
+        if not check_views(extra):
             return ""
     return candidate if len(matches)>=2 else ""
 
@@ -265,8 +279,9 @@ def main():
             final = final or rescue
             pre_best=final
             rescue_start=time.perf_counter()
-            best, best_detail=best_rescue(path,best_cache,session,chars,im) if not final and not conflict else ("",{})
-            best_ms=round((time.perf_counter()-rescue_start)*1000) if not pre_best and not conflict else 0
+            # Best models did not improve the previous run; keep benchmark code inactive.
+            best, best_detail=("",{})
+            best_ms=0
             final=final or best
             wrong = bool(final and final != expected)
             must_read = i != 12
