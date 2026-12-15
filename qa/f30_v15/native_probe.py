@@ -55,9 +55,9 @@ def render(text, blur=0, dpi=200):
     assert box
     return ImageOps.expand(result.crop(box), 12, 255)
 
-def tess(api, im):
+def tess(api, im, psm=7):
     gray = im.convert("L")
-    api.SetPageSegMode(7)
+    api.SetPageSegMode(psm)
     assert api.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
     api.SetImageBytes(gray.tobytes(), gray.width, gray.height, 1, gray.width)
     try:
@@ -76,6 +76,30 @@ def neural(session, chars, image):
     assert len(chars) == y.shape[-1]
     ids = y.argmax(axis=-1)
     return "".join(chars[v] for j,v in enumerate(ids) if v and (not j or ids[j-1]!=v)).strip()
+
+def specialized(apis, session, chars, im):
+    # Reproduce the specialized isolated-word path, retaining separate metrics
+    # from the initial single-view component test. All samples are fictitious.
+    ink = im.convert("L").point(lambda p: 255 if p < 120 else 0).getbbox()
+    if not ink:
+        return "", {}
+    tight = im.crop(ink)
+    if tight.height < 10 or not 2 < tight.width / tight.height < 15:
+        return "", {}
+    nv = [neural(session, chars, ImageOps.expand(tight, p, 255)) for p in (2,4,8,12)]
+    support = {}
+    for lang in ("eng","spa"):
+        votes = []
+        for scale in (2,3,4):
+            view = ImageOps.expand(tight.resize((tight.width*scale,tight.height*scale),Image.Resampling.LANCZOS),12,255)
+            reads = [tess(apis[lang],view,psm) for psm in (8,13)]
+            votes.append(reads)
+        support[lang]=votes
+    # Experimental diagnostic only: no change to production acceptance policy.
+    candidate = nv[0] if len(set(nv)) == 1 and re.fullmatch(r"[A-Za-z0-9-]{4,16}",nv[0]) else ""
+    pairs = [pair[0] for pair in support["eng"] if pair[0] and pair[0]==pair[1]]
+    accepted = candidate if candidate and pairs.count(candidate)>=2 and pairs.count(candidate)>len(pairs)/2 else ""
+    return accepted, {"neural":nv,"tesseract":support}
 
 def main():
     assert platform.system() == "Windows"
@@ -102,7 +126,8 @@ def main():
             c = neural(session, chars, im)
             # Synthetic component test: don't present this as the full application's gate.
             passed = a == expected and c == expected
-            results.append({"case":i,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"passed":passed,"ms":round((time.perf_counter()-start)*1000)})
+            recovered, details = specialized(apis, session, chars, im)
+            results.append({"case":i,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"passed":passed,"specialized_exact":recovered==expected,"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
         barcode = zxingcpp.create_barcode("SYNTHETIC-QA-ONLY", zxingcpp.BarcodeFormat.QRCode)
         image = np.asarray(zxingcpp.write_barcode_to_image(barcode, scale=6))
         qr_ok = any(x.text=="SYNTHETIC-QA-ONLY" for x in zxingcpp.read_barcodes(image))
