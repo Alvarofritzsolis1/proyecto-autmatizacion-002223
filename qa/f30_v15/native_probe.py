@@ -167,6 +167,60 @@ def original_view_probe(apis, session, chars, crop):
             return ""
     return candidate if len(matches)>=2 else ""
 
+BEST_REV = "e12c65a915945e4c28e237a9b52bc4a8f39a0cec"
+BEST_FILES = {"eng": ("176dc3220de7db34d3b3aecbfa42043a6038348b",15400601),
+              "spa": ("18ceb5679049d25f9e5486a1571359829530e7e0",13570187)}
+
+def best_apis(path, cache):
+    """Load official, revision-pinned best models only if needed."""
+    if cache:
+        return cache
+    folder=path/"best"
+    folder.mkdir(exist_ok=True)
+    for lang,(blob,size) in BEST_FILES.items():
+        file=folder/(lang+".traineddata")
+        if not file.exists():
+            url=f"https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/{BEST_REV}/{lang}.traineddata"
+            with urllib.request.urlopen(url,timeout=60) as resp:
+                data=resp.read(size+1)
+            assert len(data)==size
+            assert hashlib.sha1(("blob %d" % size).encode()+b"\0"+data).hexdigest()==blob
+            file.write_bytes(data)
+        data=file.read_bytes()
+        assert len(data)==size
+        assert hashlib.sha1(("blob %d" % size).encode()+b"\0"+data).hexdigest()==blob
+        api=t.PyTessBaseAPI(init=False)
+        variables={"load_system_dawg":"0","load_freq_dawg":"0"}
+        api.InitFull(path=str(folder),lang=lang,oem=t.OEM.LSTM_ONLY,variables=variables)
+        assert all(api.GetBoolVariable(v) is False for v in variables)
+        cache[lang]=api
+    return cache
+
+def best_rescue(path, cache, session, chars, crop):
+    # Independent neural corroboration, never choose the closest known test string.
+    ink=crop.convert("L").point(lambda p:255 if p<120 else 0).getbbox()
+    if not ink:
+        return "", {}
+    tight=crop.crop(ink)
+    if tight.height<10 or not 2<tight.width/tight.height<15:
+        return "", {}
+    nv=[neural(session,chars,ImageOps.expand(tight,pad,255)) for pad in (2,4,8,12)]
+    strong=[v for v,s in nv if s>=.95 and re.fullmatch(r"[A-Za-z0-9-]{4,16}",v)]
+    credible={v for v,s in nv if s>=.90 and re.fullmatch(r"[A-Za-z0-9-]{4,16}",v)}
+    if len(strong)<3 or len(credible)!=1:
+        return "", {"neural":nv,"reason":"neural_uncertain"}
+    candidate=strong[0]
+    models=best_apis(path,cache)
+    views=[crop,ImageOps.expand(tight,8,255),ImageOps.expand(tight,16,255)]
+    paired=[]
+    for view in views:
+        paired.append([tess(models[m],view,7,True) for m in ("eng","spa")])
+    for pair in paired:
+        if pair[0]==pair[1] and pair[0]!=candidate and re.fullmatch(r"[A-Za-z0-9-]{4,16}",pair[0]):
+            return "", {"neural":nv,"best":paired,"reason":"contradiction"}
+    accepted=sum(pair==[candidate,candidate] for pair in paired)>=2
+    return candidate if accepted else "", {"neural":nv,"best":paired}
+
 def main():
     assert platform.system() == "Windows"
     path = assets()
@@ -176,6 +230,7 @@ def main():
     session = ort.InferenceSession(str(path/"rec.onnx"), opts, providers=["CPUExecutionProvider"])
     chars = [""] + (path/"dict.txt").read_text(encoding="utf-8").splitlines() + [" "]
     apis = {}
+    best_cache = {}
     results = []
     try:
         for lang in ("eng", "spa", "spa_old"):
@@ -208,15 +263,20 @@ def main():
                 final = ''
             rescue = original_view_probe(apis,session,chars,im) if not final and not conflict else ''
             final = final or rescue
+            pre_best=final
+            rescue_start=time.perf_counter()
+            best, best_detail=best_rescue(path,best_cache,session,chars,im) if not final and not conflict else ("",{})
+            best_ms=round((time.perf_counter()-rescue_start)*1000) if not pre_best and not conflict else 0
+            final=final or best
             wrong = bool(final and final != expected)
             must_read = i != 12
-            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":recovered==expected,"primary_exact":primary==expected,"combined_exact":final==expected,"original_view_exact":rescue==expected,"conflict":conflict,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
+            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":recovered==expected,"primary_exact":primary==expected,"combined_exact":final==expected,"pre_best_exact":pre_best==expected,"best_exact":best==expected,"best_details":best_detail,"best_ms":best_ms,"original_view_exact":rescue==expected,"conflict":conflict,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
         barcode = zxingcpp.create_barcode("SYNTHETIC-QA-ONLY", zxingcpp.BarcodeFormat.QRCode)
         image = np.asarray(zxingcpp.write_barcode_to_image(barcode, scale=6))
         qr_ok = any(x.text=="SYNTHETIC-QA-ONLY" for x in zxingcpp.read_barcodes(image))
         results.append({"case":"qr","passed":qr_ok})
     finally:
-        for api in apis.values():
+        for api in list(apis.values())+list(best_cache.values()):
             api.End()
     print(json.dumps(results,indent=2))
     (ROOT/"result.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
