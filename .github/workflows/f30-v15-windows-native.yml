@@ -3,6 +3,10 @@ name: F30 Windows native OCR QA
   push:
     branches:
       - qa/f30-v15-windows-native-20261215
+    paths:
+      - 'qa/f30_v15/native_probe.py'
+      - 'qa/f30_v15/requirements-win.lock'
+      - '.github/workflows/f30-v15-windows-native.yml'
 permissions:
   contents: read
 jobs:
