@@ -137,6 +137,36 @@ def production_primary_probe(apis, session, chars, crop):
         return ""
     return candidate
 
+def original_view_probe(apis, session, chars, crop):
+    # Same conservative rescue tested in the local application.
+    crop=crop.convert("L")
+    ink=crop.point(lambda p:255 if p<120 else 0).getbbox()
+    if not ink:
+        return ""
+    tight=crop.crop(ink)
+    if tight.height<10 or not 2<tight.width/tight.height<15:
+        return ""
+    votes=[]
+    seen=set()
+    for pad in (2,4,8,12):
+        value,score=neural(session,chars,ImageOps.expand(tight,pad,255))
+        if re.fullmatch(r"[A-Za-z0-9-]{4,16}",value):
+            if score>=.90:
+                seen.add(value)
+            if score>=.95:
+                votes.append(value)
+    if len(votes)<3 or len(seen)!=1:
+        return ""
+    candidate=votes[0]
+    matches=set()
+    for idx,view in enumerate((crop,ImageOps.expand(tight,8,255),ImageOps.expand(tight,16,255))):
+        readings={tess(apis[model],view,7,True) for model in ("eng","spa")}
+        if readings=={candidate}:
+            matches.add(idx)
+        elif len(readings)==1 and any(re.fullmatch(r"[A-Za-z0-9-]{4,16}",v) for v in readings):
+            return ""
+    return candidate if len(matches)>=2 else ""
+
 def main():
     assert platform.system() == "Windows"
     path = assets()
@@ -157,7 +187,9 @@ def main():
         samples=[("AbC123xy",0),("B7mK9sWx",.45),("AbC123xy",0),("Zp4T8rM2",.35),
                  ("G8vP2qK6",.3),("Y7cD9uR4",.5),("t5H3xN8a",.35),("Q2zL6wS9",.5),
                  ("n4V7gB2y",.3),("F6rW3pT8",.4),("K9dM5jC2",.55),("a8X2eU7b",.25),
-                 ("O0Il1S5Z",.55),("B8G6Q0D2",.7)]
+                 ("O0Il1S5Z",.55),("B8G6Q0D2",.7),
+                 ("r6K2mX9v",.45),("D5gN8qT3",.25),("U7p4cH6a",.35),("w9E3bJ2s",.5),
+                 ("V3n8R5kQ",.4),("c7L2yM4h",.6)]
         for i, (expected, blur) in enumerate(samples):
             start = time.perf_counter()
             im = render(expected, blur)
@@ -174,9 +206,11 @@ def main():
             conflict = bool(primary and recovered and primary!=recovered)
             if conflict:
                 final = ''
+            rescue = original_view_probe(apis,session,chars,im) if not final and not conflict else ''
+            final = final or rescue
             wrong = bool(final and final != expected)
-            must_read = i < 12
-            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":recovered==expected,"primary_exact":primary==expected,"combined_exact":final==expected,"conflict":conflict,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
+            must_read = i != 12
+            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":recovered==expected,"primary_exact":primary==expected,"combined_exact":final==expected,"original_view_exact":rescue==expected,"conflict":conflict,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
         barcode = zxingcpp.create_barcode("SYNTHETIC-QA-ONLY", zxingcpp.BarcodeFormat.QRCode)
         image = np.asarray(zxingcpp.write_barcode_to_image(barcode, scale=6))
         qr_ok = any(x.text=="SYNTHETIC-QA-ONLY" for x in zxingcpp.read_barcodes(image))
