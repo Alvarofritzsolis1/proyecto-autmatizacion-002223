@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent
 MODELS = {
     "eng.traineddata": ("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/eng.traineddata", "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2"),
     "spa.traineddata": ("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/spa.traineddata", "6f2e04d02774a18f01bed44b1111f2cd7f3ba7ac9dc4373cd3f898a40ea6b464"),
+    "spa_old.traineddata": ("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/4.1.0/spa_old.traineddata", "11d89a6763ff134ef8f7e41b995974d36fba5d1a807156d3202d7bf991bb1823"),
     "rec.onnx": ("https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/latin/rec.onnx", "614ffc2d6d3902d360fad7f1b0dd455ee45e877069d14c4e51a99dc4ef144409"),
     "dict.txt": ("https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/latin/dict.txt", "3c0a8a79b612653c25f765271714f71281e4e955962c153e272b7b8c1d2b13ff"),
 }
@@ -55,10 +56,10 @@ def render(text, blur=0, dpi=200):
     assert box
     return ImageOps.expand(result.crop(box), 12, 255)
 
-def tess(api, im, psm=7):
+def tess(api, im, psm=7, whitelist=True):
     gray = im.convert("L")
     api.SetPageSegMode(psm)
-    assert api.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-")
+    assert api.SetVariable("tessedit_char_whitelist", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" if whitelist else "")
     api.SetImageBytes(gray.tobytes(), gray.width, gray.height, 1, gray.width)
     try:
         assert api.Recognize(timeout=8000)
@@ -103,6 +104,39 @@ def specialized(apis, session, chars, im):
     accepted = candidate if candidate and pairs.count(candidate)>=2 and pairs.count(candidate)>len(pairs)/2 else ""
     return accepted, {"neural":nv,"tesseract":support}
 
+def production_primary_probe(apis, session, chars, crop):
+    """Mirror primary isolated-key branch; full PDF anchoring tested separately."""
+    from collections import defaultdict
+    obs = []
+    for scale, mode in ((1,"binary"),(2,"binary"),(3,"binary"),(3,"sharp")):
+        view = crop.resize((crop.width*scale,crop.height*scale),Image.Resampling.LANCZOS)
+        if mode=="binary":
+            view=view.point(lambda p:255 if p>155 else 0)
+        else:
+            view=view.filter(ImageFilter.UnsharpMask(2,160,2))
+        view=ImageOps.expand(view,12,255)
+        for lang in ("spa","spa_old"):
+            obs.append((lang,str(scale)+mode,tess(apis[lang],view,7,False)))
+    value, score=neural(session,chars,ImageOps.expand(crop,5,255))
+    if score>=.90:
+        obs.append(("latin","gray",value))
+    support=defaultdict(set)
+    for model,view,value in obs:
+        if re.fullmatch(r"[A-Za-z0-9-]{4,16}",value):
+            support[value].add((model,view))
+    ranked=sorted(support,key=lambda x:len(support[x]),reverse=True)
+    if not ranked:
+        return ""
+    candidate=ranked[0]
+    votes=support[candidate]
+    if len(votes)<3 or len({m for m,_ in votes})<2:
+        return ""
+    if any(len({m for m,_ in support[x]})>=2 or len(support[x])>=len(votes) for x in ranked[1:]):
+        return ""
+    if not any(m=="latin" for m,_ in votes) or len({(m,v) for m,v in votes if m!="latin"})<2:
+        return ""
+    return candidate
+
 def main():
     assert platform.system() == "Windows"
     path = assets()
@@ -114,7 +148,7 @@ def main():
     apis = {}
     results = []
     try:
-        for lang in ("eng", "spa"):
+        for lang in ("eng", "spa", "spa_old"):
             api = t.PyTessBaseAPI(init=False)
             variables = {"load_system_dawg":"0", "load_freq_dawg":"0"}
             api.InitFull(path=str(path), lang=lang, oem=t.OEM.LSTM_ONLY, variables=variables)
@@ -135,10 +169,14 @@ def main():
             recovered, details = specialized(apis, session, chars, im)
             # Evaluate final experimental output: exact or abstained, never a wrong value.
             # Baseline is preserved separately; hard ambiguous cases may abstain.
-            final = recovered
+            primary = production_primary_probe(apis,session,chars,im)
+            final = primary or recovered
+            conflict = bool(primary and recovered and primary!=recovered)
+            if conflict:
+                final = ''
             wrong = bool(final and final != expected)
             must_read = i < 12
-            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":final==expected,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
+            results.append({"case":i,"expected":expected,"baseline_passed":passed,"eng_exact":a==expected,"spa_exact":b==expected,"neural_exact":c==expected,"neural_min_confidence":round(confidence,3),"specialized_exact":recovered==expected,"primary_exact":primary==expected,"combined_exact":final==expected,"conflict":conflict,"abstained":not bool(final),"wrong_accept":wrong,"passed":not wrong and (not must_read or final==expected),"specialized_details":details,"ms":round((time.perf_counter()-start)*1000)})
         barcode = zxingcpp.create_barcode("SYNTHETIC-QA-ONLY", zxingcpp.BarcodeFormat.QRCode)
         image = np.asarray(zxingcpp.write_barcode_to_image(barcode, scale=6))
         qr_ok = any(x.text=="SYNTHETIC-QA-ONLY" for x in zxingcpp.read_barcodes(image))
